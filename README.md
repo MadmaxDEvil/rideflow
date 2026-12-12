@@ -1,14 +1,43 @@
 # RideFlow – Step 1: Event simulator (New York City)
 
-This step makes the live data for RideFlow. It is just three Python files:
+This step makes the live data for RideFlow.
 
 | File | What it does |
 |---|---|
-| `simulator.py` | Creates the two live streams (`driver_location` and `ride_request`) and sends them to Kafka at 5,000 events per second, with GPS noise, late events and duplicate events. |
+| `simulator.py` | Creates the two live streams (`driver_location` and `ride_request`) and sends them to Kafka at 5,000 events per second, with GPS noise, late events and duplicate events. Where and how fast things happen comes from real NYC taxi trips. |
 | `output.py` | Reads the streams back and shows you what is arriving: events per second, % late, % duplicates and some sample events. |
-| `test_simulator.py` | Tests that check the rate, the late events, the duplicates, the GPS noise and the surge mode. |
+| `test_simulator.py` | Tests that check the rate, the late events, the duplicates, the GPS noise, the surge mode and the real-data shaping. |
+| `stream_trips.py` | Sends the real TLC taxi trips from a parquet file into Kafka (topic `taxi_trips`) one row at a time, with a delay. |
+| `prepare_data.py` | Reads a month of TLC trips and writes `nyc_profile.json` (busy zones, where trips go, speed per hour). |
+| `nyc_zones.csv`, `nyc_profile.json` | The 263 TLC taxi zones, and the patterns learned from January 2026 yellow-taxi trips. |
 
 `docker-compose.yml` starts Kafka (3 brokers).
+
+## Real data (NYC TLC trip records)
+
+Download a month from https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page
+(we used `yellow_tripdata_2026-01.parquet`: 3,724,889 trips, 3,486,904 left after cleaning).
+
+```bash
+# Learn the city's patterns for the simulator (already done, result is in nyc_profile.json)
+python prepare_data.py yellow_tripdata_2026-01.parquet
+
+# Replay the real trips into Kafka, row by row
+python stream_trips.py yellow_tripdata_2026-01.parquet                 # 10 trips/s (0.1 s delay)
+python stream_trips.py yellow_tripdata_2026-01.parquet --delay 0.01    # 100 trips/s
+python stream_trips.py yellow_tripdata_2026-01.parquet --speedup 60    # real timing, 60x faster
+python stream_trips.py yellow_tripdata_2026-01.parquet --limit 5 --print   # look at 5 rows, no Kafka
+```
+
+What the simulator takes from the data:
+
+- **Where requests start:** pickup zones are picked as often as in the real data (Upper East
+  Side, Midtown, JFK and Penn Station are the busiest).
+- **Where requests go:** the drop zone is picked from the real top 25 destinations of the pickup zone.
+- **Where drivers are:** drivers are spread over Manhattan, Queens, Brooklyn and the Bronx in the
+  same proportion as real pickups, and drive between real taxi zones.
+- **How fast drivers go:** the real median taxi speed for each hour of the day
+  (about 25 km/h at 5 AM, about 13 km/h in the afternoon).
 
 ## How to run it
 
@@ -34,7 +63,7 @@ python simulator.py --sink print --rate 200 | python output.py --stdin
 Run the tests:
 
 ```bash
-pytest -v                                        # 20 tests, about 1 minute
+pytest -v                                        # 23 tests, under a minute
 KAFKA_BOOTSTRAP=localhost:9092 pytest -v         # adds the test that goes through Kafka
 ```
 
@@ -66,11 +95,10 @@ KAFKA_BOOTSTRAP=localhost:9092 pytest -v         # adds the test that goes throu
 
 ## How the simulator works
 
-1. **Drivers.** At 5,000 events/s there are 13,235 drivers spread over Manhattan, Brooklyn/Queens
-   and the Bronx. Each one drives between busy places (Times Square, Penn Station, JFK,
-   Williamsburg …), slower in rush hour and faster at night. Drivers take trips, finish them,
-   wait for the next one, go offline and come back.
-2. **Ride requests.** About 490 per second, picked up and dropped near the same busy places.
+1. **Drivers.** At 5,000 events/s there are 13,235 drivers spread over Manhattan, Queens,
+   Brooklyn and the Bronx. Each one drives between real taxi zones at the real speed for that
+   hour. Drivers take trips, finish them, wait for the next one, go offline and come back.
+2. **Ride requests.** About 490 per second, from and to zones picked like the real trips.
 3. **Rate.** Every 0.1 s one group of drivers sends its ping (30 groups × 0.1 s = 3 s), and
    the right number of ride requests is added. The loop follows the real clock, so the rate
    stays at the target. `--rate` is the total for both streams, duplicates included.
@@ -102,16 +130,17 @@ KAFKA_BOOTSTRAP=localhost:9092 pytest -v         # adds the test that goes throu
 
 ## Tested results
 
-We ran Kafka with 3 brokers, ran `python simulator.py --duration 180 --surge-at 90 --surge-for 45`
+We ran Kafka with 3 brokers, ran `python simulator.py --duration 150 --surge-at 70 --surge-for 40`
 and read everything back from Kafka with `python output.py`:
 
 | What | Result |
 |---|---|
-| Events per second, read back from Kafka | **5,048** (target 5,000) |
+| Events per second, read back from Kafka | **5,052** (target 5,000) |
 | driver_location / ride_request | about 4,500/s and 500/s |
 | Late events | 5.0% (set to 5%) |
 | Duplicates | 2.0% (set to 2%) |
-| Requests near Madison Square Garden, per 15 s | about 1,340 normally, about 5,200 during the surge |
+| Requests near Madison Square Garden, per 15 s | about 1,450 normally, about 5,150 during the surge |
 | Send errors | 0 |
 
-All 21 tests pass (20 offline + 1 through Kafka).
+`stream_trips.py` sent 5,300 real trips into `taxi_trips` with 0 errors.
+All 24 tests pass (23 offline + 1 through Kafka).

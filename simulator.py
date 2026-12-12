@@ -8,6 +8,11 @@ Sends two live streams into Kafka:
                     every driver sends one ping every 3 seconds
   ride_request    : request_id, rider_id, pickup/drop lat/lon, vehicle_type, timestamp
 
+Where and how fast things happen is learned from real NYC TLC taxi trips
+(nyc_profile.json, made by prepare_data.py): busy zones get more drivers and
+requests, trips go where real trips go, and drivers drive at the real median
+taxi speed for each hour of the day.
+
 To make the data look like the real world (and to test the pipeline), it also adds:
 
   * GPS noise          - every position is a few metres off, a few are 150-400 m off
@@ -27,7 +32,9 @@ in the folder you started the simulator from.
 """
 
 import argparse
+import csv
 import heapq
+import itertools
 import json
 import math
 import os
@@ -44,51 +51,52 @@ REQUEST_TOPIC = "ride_request"
 H3_RES = 8  # zone size used everywhere in RideFlow
 
 # ---------------------------------------------------------------------------
-# New York City map data
+# New York City map data, learned from real TLC taxi trips
 # ---------------------------------------------------------------------------
+# nyc_zones.csv     : centre point and size of the 263 official TLC taxi zones
+# nyc_profile.json  : made by prepare_data.py from a month of real yellow-taxi trips:
+#                     how busy each zone is, where its trips go, and speed per hour
 
-# Busy places where trips start and end: (name, lat, lon, how busy).
-# Grouped by borough so drivers do not drive straight across a river.
-HOTSPOTS = {
-    "manhattan": [
-        ("Times Square", 40.7580, -73.9855, 16),
-        ("Penn Station", 40.7506, -73.9935, 12),
-        ("Grand Central", 40.7527, -73.9772, 12),
-        ("Upper East Side", 40.7736, -73.9566, 12),
-        ("Upper West Side", 40.7870, -73.9754, 10),
-        ("Union Square", 40.7359, -73.9911, 10),
-        ("Chelsea", 40.7465, -74.0014, 9),
-        ("SoHo", 40.7233, -74.0030, 8),
-        ("Financial District", 40.7075, -74.0090, 9),
-        ("Lower East Side", 40.7170, -73.9870, 8),
-        ("Harlem", 40.8116, -73.9465, 6),
-    ],
-    "brooklyn_queens": [
-        ("JFK Airport", 40.6413, -73.7781, 10),
-        ("LaGuardia Airport", 40.7740, -73.8720, 9),
-        ("Williamsburg", 40.7110, -73.9530, 8),
-        ("Downtown Brooklyn", 40.6928, -73.9850, 7),
-        ("Park Slope", 40.6710, -73.9814, 5),
-        ("Astoria", 40.7644, -73.9180, 5),
-        ("Long Island City", 40.7447, -73.9400, 5),
-        ("Jackson Heights", 40.7557, -73.8831, 5),
-    ],
-    "bronx": [
-        ("Fordham", 40.8615, -73.8904, 4),
-        ("Yankee Stadium area", 40.8270, -73.9200, 3),
-        ("Parkchester", 40.8370, -73.8600, 3),
-    ],
-}
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_city():
+    with open(os.path.join(HERE, "nyc_zones.csv")) as f:
+        zones = {r["zone_id"]: r for r in csv.DictReader(f)}
+    with open(os.path.join(HERE, "nyc_profile.json")) as f:
+        profile = json.load(f)
+
+    # Busy places per borough: (zone name, lat, lon, pickups per month, zone radius km).
+    # Drivers stay in their borough so they do not drive straight across a river.
+    hotspots = {}
+    for zone_id, pickups in profile["pickups_by_zone"].items():
+        z = zones[zone_id]
+        borough = z["borough"].lower().replace(" ", "_")
+        if borough in ("manhattan", "brooklyn", "queens", "bronx"):
+            hotspots.setdefault(borough, []).append(
+                (z["zone"], float(z["lat"]), float(z["lon"]), pickups, float(z["radius_km"])))
+
+    # Ride requests: pickup zones weighted by real pickups, drop zones by real trips.
+    pickup_zones = [(zones[k], v) for k, v in profile["pickups_by_zone"].items()
+                    if zones[k]["borough"] not in ("EWR", "Unknown", "N/A")]
+    destinations = {k: [(zones[d], n) for d, n in v.items()
+                        if zones[d]["borough"] not in ("EWR", "Unknown", "N/A")]
+                    for k, v in profile["destinations_by_zone"].items()}
+    return hotspots, pickup_zones, destinations, profile["median_speed_kmph_by_hour"]
+
+
+HOTSPOTS, PICKUP_ZONES, DESTINATIONS, SPEED_BY_HOUR = load_city()
+BOROUGH_WEIGHTS = {b: sum(h[3] for h in spots) for b, spots in HOTSPOTS.items()}
 
 # Where a big game can end (demo story). Default: Madison Square Garden.
 VENUES = {
     "msg": ("Madison Square Garden", 40.7505, -73.9934, "manhattan"),
     "yankee": ("Yankee Stadium", 40.8296, -73.9262, "bronx"),
-    "barclays": ("Barclays Center", 40.6826, -73.9754, "brooklyn_queens"),
+    "barclays": ("Barclays Center", 40.6826, -73.9754, "brooklyn"),
 }
 
 # Rough box around the city, used for sanity checks in the tests.
-NYC_BOX = {"lat_min": 40.56, "lat_max": 40.92, "lon_min": -74.05, "lon_max": -73.70}
+NYC_BOX = {"lat_min": 40.48, "lat_max": 40.93, "lon_min": -74.27, "lon_max": -73.68}  # the five boroughs
 
 VEHICLE_TYPES = ["standard", "shared", "comfort", "xl", "black"]
 VEHICLE_WEIGHTS = [50, 10, 18, 14, 8]
@@ -120,14 +128,10 @@ def zone_of(lat, lon):
     return h3.latlng_to_cell(lat, lon, H3_RES)
 
 
-def traffic_factor(epoch_seconds):
-    """NYC traffic: slow in rush hour, fast at night. (New York is UTC-5.)"""
+def typical_speed(epoch_seconds):
+    """Median real taxi speed (km/h) at this hour of the day in New York (UTC-5)."""
     hour = (datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).hour - 5) % 24
-    if hour < 6:
-        return 1.5
-    if 7 <= hour < 10 or 16 <= hour < 19:
-        return 0.7
-    return 1.0
+    return SPEED_BY_HOUR[hour]
 
 
 # ---------------------------------------------------------------------------
@@ -145,11 +149,11 @@ class Driver:
         self.speed = 0.0
         self.parked = rng.random() < 0.35  # some idle drivers wait instead of cruising
 
-    def random_spot(self, spread_km=0.5):
-        """A random point near one of this borough's hotspots."""
-        name, lat, lon, _ = self.rng.choices(HOTSPOTS[self.borough],
-                                             weights=[h[3] for h in HOTSPOTS[self.borough]])[0]
-        return move_point(lat, lon, self.rng.gauss(0, spread_km), self.rng.gauss(0, spread_km))
+    def random_spot(self):
+        """A random point in one of this borough's taxi zones (busy zones more often)."""
+        spots = HOTSPOTS[self.borough]
+        name, lat, lon, _, radius = self.rng.choices(spots, weights=[h[3] for h in spots])[0]
+        return move_point(lat, lon, self.rng.gauss(0, radius / 2), self.rng.gauss(0, radius / 2))
 
     def start_trip(self):
         self.status = "on_trip"
@@ -187,9 +191,9 @@ class Driver:
         elif rng.random() < 0.12:              # red light / jam
             target = rng.uniform(0, 4)
         elif self.status == "on_trip":
-            target = rng.gauss(20, 6) * traffic_factor(now)
+            target = rng.gauss(1.0, 0.25) * typical_speed(now)   # real taxi speed this hour
         else:
-            target = rng.gauss(12, 4) * traffic_factor(now)
+            target = rng.gauss(0.6, 0.2) * typical_speed(now)    # cruising slower, looking for riders
         target = min(max(target, 0.0), 65.0)
         self.speed = 0.5 * self.speed + 0.5 * target   # no 0 -> 60 jumps
 
@@ -244,14 +248,15 @@ class Simulator:
         self.requests_per_s = max(0.0, real - drivers / self.PING_EVERY)
 
         # Faker makes the ids. Drivers are spread over the boroughs like the demand is.
-        boroughs = self.rng.choices(["manhattan", "brooklyn_queens", "bronx"],
-                                    weights=[60, 33, 7], k=drivers)
+        boroughs = self.rng.choices(list(BOROUGH_WEIGHTS), weights=list(BOROUGH_WEIGHTS.values()),
+                                    k=drivers)
         ids = set()
         while len(ids) < drivers:
             ids.add(self.fake.bothify("DRV-NY-#######"))
         self.drivers = [Driver(i, b, self.rng) for i, b in zip(sorted(ids), boroughs)]
         self.rng.shuffle(self.drivers)
         self.riders = [self.fake.bothify("RDR-########") for _ in range(20000)]
+        self.pickup_cum = list(itertools.accumulate(n for _, n in PICKUP_ZONES))
 
         # Drivers are split into 30 groups; one group pings each tick (30 x 0.1 s = 3 s).
         self.groups = int(round(self.PING_EVERY / self.TICK))
@@ -323,16 +328,21 @@ class Simulator:
 
     def new_request(self, now, surge):
         if surge:
-            # Pickup inside the venue's H3 cell or one of its 6 neighbours.
+            # Pickup inside the venue's H3 cell or one of its 6 neighbours;
+            # fans go home all over the city.
             cell = self.rng.choice(sorted(self.venue_zones))
             c_lat, c_lon = h3.cell_to_latlng(cell)
             p_lat, p_lon = move_point(c_lat, c_lon, self.rng.gauss(0, 0.1), self.rng.gauss(0, 0.1))
+            from_zone = None
             weights = SURGE_VEHICLE_WEIGHTS
         else:
-            p_lat, p_lon = self.random_hotspot_point()
+            # Pickup zone picked like real taxi pickups; drop zone like real trips from that zone.
+            zone = self.rng.choices(PICKUP_ZONES, cum_weights=self.pickup_cum)[0][0]
+            p_lat, p_lon = self.point_in(zone)
+            from_zone = zone["zone_id"]
             weights = VEHICLE_WEIGHTS
         for _ in range(5):  # nobody books a ride under 1 km
-            d_lat, d_lon = self.random_hotspot_point()
+            d_lat, d_lon = self.point_in(self.pick_drop_zone(from_zone))
             if distance_km(p_lat, p_lon, d_lat, d_lon) > 1:
                 break
         request_id = self.fake.uuid4()
@@ -349,11 +359,17 @@ class Simulator:
         }
         return request_id, event
 
-    def random_hotspot_point(self):
-        borough = self.rng.choices(list(HOTSPOTS), weights=[60, 33, 7])[0]
-        spots = HOTSPOTS[borough]
-        _, lat, lon, _ = self.rng.choices(spots, weights=[s[3] for s in spots])[0]
-        return move_point(lat, lon, self.rng.gauss(0, 0.6), self.rng.gauss(0, 0.6))
+    def pick_drop_zone(self, from_zone_id):
+        """Where real trips from this zone go (or anywhere busy, for surge requests)."""
+        choices = DESTINATIONS.get(from_zone_id) if from_zone_id else None
+        if not choices:
+            return self.rng.choices(PICKUP_ZONES, cum_weights=self.pickup_cum)[0][0]
+        return self.rng.choices(choices, weights=[n for _, n in choices])[0][0]
+
+    def point_in(self, zone):
+        """A random point inside a taxi zone (around its centre, within its size)."""
+        r = float(zone["radius_km"]) / 2
+        return move_point(float(zone["lat"]), float(zone["lon"]), self.rng.gauss(0, r), self.rng.gauss(0, r))
 
     def send_or_hold(self, out, now, topic, key, event):
         """Send now, or hold back as a late event; maybe also queue a duplicate."""

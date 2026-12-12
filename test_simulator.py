@@ -263,3 +263,46 @@ def test_5000_events_per_second_into_kafka():
         received += sum(1 for m in consumer.consume(5000, timeout=1) if not m.error())
     consumer.close()
     assert received == result["sent"]        # every event reached Kafka
+
+
+# ---------------------------------------------------------------- real TLC data
+
+def test_requests_follow_real_taxi_pickups():
+    """Simulated pickups land in the same busy zones as the real TLC trips."""
+    import simulator
+    zones = {z["zone_id"]: z for z, _ in simulator.PICKUP_ZONES}
+    real_top = [z["zone_id"] for z, _ in sorted(simulator.PICKUP_ZONES, key=lambda x: -x[1])[:10]]
+
+    def nearest_zone(lat, lon):
+        return min(zones, key=lambda k: distance_km(lat, lon, float(zones[k]["lat"]), float(zones[k]["lon"])))
+
+    _, sent = simulate(30, late_frac=0, dup_frac=0, seed=9)
+    pickups = Counter(nearest_zone(e["pickup_lat"], e["pickup_lon"])
+                      for _, topic, _, e in sent if topic == REQUEST_TOPIC)
+    sim_top = [z for z, _ in pickups.most_common(10)]
+    assert len(set(sim_top) & set(real_top)) >= 6
+
+
+def test_drivers_use_real_speed_for_the_hour():
+    import simulator
+    assert len(simulator.SPEED_BY_HOUR) == 24
+    sim = Simulator(rate=1000, seed=6)
+    for i in range(300):
+        sim.tick(T0 + i * sim.TICK)
+    on_trip = sorted(d.speed for d in sim.drivers if d.status == "on_trip" and d.speed > 4)
+    median = on_trip[len(on_trip) // 2]
+    assert median == pytest.approx(simulator.typical_speed(T0), rel=0.25)
+
+
+def test_stream_trips_turns_a_row_into_a_message():
+    from stream_trips import load_zones, to_message
+    row = {"tpep_pickup_datetime": datetime(2026, 1, 1, 0, 54, 4),
+           "tpep_dropoff_datetime": datetime(2026, 1, 1, 0, 59, 37),
+           "trip_distance": 0.97, "PULocationID": 161, "DOLocationID": 132,
+           "fare_amount": 7.2, "passenger_count": float("nan")}
+    msg = to_message(row, "t-1", load_zones("nyc_zones.csv"))
+    assert msg["pickup_datetime"] == "2026-01-01T00:54:04"
+    assert msg["pickup_zone"] == "Midtown Center" and msg["dropoff_zone"] == "JFK Airport"
+    assert msg["trip_distance_km"] == pytest.approx(1.561, abs=0.001)
+    assert msg["passenger_count"] is None
+    json.dumps(msg)  # must be valid JSON

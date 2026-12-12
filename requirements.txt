@@ -1,5 +1,6 @@
 confluent-kafka>=2.4
 h3>=4.1
 Faker>=25.0
-numpy>=1.26
-orjson>=3.9
+pyarrow>=14
+pandas>=2.0
+pytest>=8.0

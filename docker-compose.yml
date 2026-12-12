@@ -1,7 +1,7 @@
-# RideFlow local stack: 3-broker Kafka (KRaft, no ZooKeeper) + the event simulator.
-#   docker compose up -d kafka-1 kafka-2 kafka-3     # Kafka only (run the simulator from your venv)
-#   docker compose up -d                              # Kafka + simulator at 5,000 events/s
-#   docker compose --profile ui up -d                 # + Kafka UI on http://localhost:8080
+# RideFlow Kafka: 3 brokers (KRaft, no ZooKeeper).
+#   docker compose up -d                  # start Kafka on localhost:9092
+#   docker compose --profile ui up -d     # + Kafka UI on http://localhost:8080
+#   docker compose down -v                # stop and delete the data
 # Three brokers so topics get replication factor 3 / min ISR 2: you can kill one broker
 # during the demo (docker compose stop kafka-2) and nothing is lost.
 
@@ -62,22 +62,6 @@ services:
       KAFKA_NODE_ID: 3
       KAFKA_LISTENERS: CONTROLLER://:9093,INTERNAL://:19092,EXTERNAL://:9095
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:19092,EXTERNAL://localhost:9095
-
-  simulator:
-    build: .
-    depends_on:
-      kafka-1: {condition: service_healthy}
-      kafka-2: {condition: service_healthy}
-      kafka-3: {condition: service_healthy}
-    restart: unless-stopped
-    ports: ["8088:8088"]   # GET /status, POST /surge/on, POST /surge/off
-    environment:
-      SIM_BOOTSTRAP: kafka-1:19092,kafka-2:19092,kafka-3:19092
-      SIM_RATE: ${SIM_RATE:-5000}
-      SIM_LATE_FRAC: ${SIM_LATE_FRAC:-0.05}
-      SIM_DUP_FRAC: ${SIM_DUP_FRAC:-0.02}
-      SIM_SURGE_VENUE: ${SIM_SURGE_VENUE:-msg}
-      SIM_CONTROL_PORT: 8088
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest

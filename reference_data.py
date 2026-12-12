@@ -166,6 +166,8 @@ def main():
     end_day = datetime.fromisoformat(a.end).date()
     history = build_history(trips, zones, fares, a.days, a.trips_per_day, end_day)
     out = os.path.join(a.out, "trip_history.parquet")
+    for c in ("requested_at", "pickup_at", "dropoff_at"):     # Spark reads microseconds
+        history[c] = history[c].astype("datetime64[us]")
     history.to_parquet(out, index=False)
     print(f"wrote {out}: {len(history):,} trips from {history.requested_at.min()} "
           f"to {history.requested_at.max()}, {(history.status != 'completed').mean():.1%} cancelled")

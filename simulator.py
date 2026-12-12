@@ -144,10 +144,11 @@ class Driver:
         self.borough = borough
         self.rng = rng
         self.lat, self.lon = self.random_spot()
-        self.status = rng.choices(["on_trip", "idle", "offline"], weights=[50, 40, 10])[0]
+        self.status = rng.choices(["on_trip", "idle", "offline"], weights=[60, 30, 10])[0]
         self.dest_lat, self.dest_lon = self.random_spot()
         self.speed = 0.0
         self.parked = rng.random() < 0.35  # some idle drivers wait instead of cruising
+        self.next_stop = None              # drop point after picking up an app rider
 
     def random_spot(self):
         """A random point in one of this borough's taxi zones (busy zones more often)."""
@@ -155,13 +156,25 @@ class Driver:
         name, lat, lon, _, radius = self.rng.choices(spots, weights=[h[3] for h in spots])[0]
         return move_point(lat, lon, self.rng.gauss(0, radius / 2), self.rng.gauss(0, radius / 2))
 
-    def start_trip(self):
+    def assign(self, pickup_lat, pickup_lon, drop_lat, drop_lon):
+        """A rider booked in the app got this driver: drive to them, then to the drop."""
         self.status = "on_trip"
         self.parked = False
-        for _ in range(5):  # trips are at least 1.5 km
-            self.dest_lat, self.dest_lon = self.random_spot()
-            if distance_km(self.lat, self.lon, self.dest_lat, self.dest_lon) > 1.5:
-                break
+        self.dest_lat, self.dest_lon = pickup_lat, pickup_lon
+        self.next_stop = (drop_lat, drop_lon)
+
+    def start_trip(self):
+        """Drive a rider somewhere. Real TLC trips: median ~3 km by road (~2.3 km straight)."""
+        self.status = "on_trip"
+        self.parked = False
+        want = min(max(self.rng.lognormvariate(math.log(2.3), 0.6), 0.8), 15)
+        best = None
+        for _ in range(8):  # of 8 random spots, take the one closest to the wanted length
+            spot = self.random_spot()
+            gap = abs(distance_km(self.lat, self.lon, *spot) - want)
+            if best is None or gap < best[0]:
+                best = (gap, spot)
+        self.dest_lat, self.dest_lon = best[1]
 
     def move(self, seconds, now, surge_venue=None):
         """Advance this driver by `seconds` of real time."""
@@ -170,9 +183,9 @@ class Driver:
         # 1. Status changes (small chance every ping)
         if self.status == "idle":
             r = rng.random()
-            if r < seconds / 240:              # gets a trip after ~4 minutes idle
+            if r < seconds / 600:              # gets a trip after ~10 minutes idle (~40% idle)
                 self.start_trip()
-            elif r < seconds / 240 + seconds / 14400:  # goes offline after ~4 hours
+            elif r < seconds / 600 + seconds / 14400:  # goes offline after ~4 hours
                 self.status = "offline"
         elif self.status == "offline" and rng.random() < seconds / 1500:  # ~25 min break
             self.status = "idle"
@@ -203,6 +216,10 @@ class Driver:
         left = distance_km(self.lat, self.lon, self.dest_lat, self.dest_lon)
         if left <= max(step, 0.02):
             self.lat, self.lon = self.dest_lat, self.dest_lon
+            if self.next_stop:                 # picked up the app rider, now to the drop
+                self.dest_lat, self.dest_lon = self.next_stop
+                self.next_stop = None
+                return
             if self.status == "on_trip":       # dropped the rider off
                 self.status = "idle"
                 self.parked = rng.random() < 0.35
@@ -255,6 +272,7 @@ class Simulator:
             ids.add(self.fake.bothify("DRV-NY-#######"))
         self.drivers = [Driver(i, b, self.rng) for i, b in zip(sorted(ids), boroughs)]
         self.rng.shuffle(self.drivers)
+        self.driver_by_id = {d.id: d for d in self.drivers}
         self.riders = [self.fake.bothify("RDR-########") for _ in range(20000)]
         self.pickup_cum = list(itertools.accumulate(n for _, n in PICKUP_ZONES))
 
@@ -484,7 +502,32 @@ class NoOutput:
 # Main loop: keeps the simulator in step with the wall clock
 # ---------------------------------------------------------------------------
 
-def run(sim, output, duration=None, surge_at=None, surge_for=300, stats_every=5.0, log=print):
+class AssignmentListener:
+    """Listens to `booking_scored` (from ai_service.py). When a rider booked in the app
+    (rider_id "WEB-...") gets a driver, that simulated driver drives to them for real."""
+
+    def __init__(self, bootstrap):
+        from confluent_kafka import Consumer
+        self.consumer = Consumer({"bootstrap.servers": bootstrap, "group.id": f"sim-assign-{os.getpid()}",
+                                  "auto.offset.reset": "latest"})
+        self.consumer.subscribe(["booking_scored"])
+
+    def apply(self, sim, log=print):
+        for m in self.consumer.consume(num_messages=100, timeout=0):
+            if m.error():
+                continue
+            b = json.loads(m.value())
+            driver = sim.driver_by_id.get(b.get("driver_id") or "")
+            if driver and b["rider_id"].startswith("WEB-"):
+                driver.assign(b["pickup_lat"], b["pickup_lon"], b["drop_lat"], b["drop_lon"])
+                log(f"{driver.id} assigned to app rider {b['rider_id']}, driving to pickup")
+
+    def close(self):
+        self.consumer.close()
+
+
+def run(sim, output, duration=None, surge_at=None, surge_for=300, stats_every=5.0, log=print,
+        listener=None):
     log(f"{len(sim.drivers)} drivers ({len(sim.drivers) / 3:.0f} pings/s) + "
         f"{sim.requests_per_s:.0f} requests/s, late {sim.late_frac:.0%}, "
         f"duplicates {sim.dup_frac:.0%}, GPS noise {sim.gps_noise_m} m")
@@ -519,6 +562,8 @@ def run(sim, output, duration=None, surge_at=None, surge_for=300, stats_every=5.
                 sim.surge_on = want
                 log(f"surge {'ON' if want else 'OFF'} at {sim.venue[0]}")
 
+            if listener and k % 5 == 0:          # check for app bookings twice a second
+                listener.apply(sim, log)
             for topic, key, value in sim.tick(scheduled):
                 output.send(topic, key, value)
             output.flush()
@@ -536,6 +581,8 @@ def run(sim, output, duration=None, surge_at=None, surge_for=300, stats_every=5.
         pass
     finally:
         output.close()
+        if listener:
+            listener.close()
 
     seconds = k * sim.TICK
     result = dict(sim.stats, seconds=round(seconds, 1),
@@ -556,8 +603,8 @@ def main():
     p.add_argument("--venue", choices=list(VENUES), default="msg", help="surge venue (default msg)")
     p.add_argument("--duration", type=float, help="stop after this many seconds")
     p.add_argument("--sink", choices=["kafka", "print", "none"], default="kafka")
-    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092,localhost:9094,localhost:9095"))
+    p.add_argument("--seed", type=int, default=None, help="fix for a repeatable run (ids then repeat too)")
     a = p.parse_args()
 
     sim = Simulator(rate=a.rate, late_frac=a.late, dup_frac=a.dup, gps_noise_m=a.gps_noise,
@@ -571,7 +618,9 @@ def main():
     # With --sink print the events go to stdout, so status lines go to stderr.
     import sys
     log = (lambda m: print(m, file=sys.stderr, flush=True)) if a.sink == "print" else print
-    run(sim, output, duration=a.duration, surge_at=a.surge_at, surge_for=a.surge_for, log=log)
+    listener = AssignmentListener(a.bootstrap) if a.sink == "kafka" else None
+    run(sim, output, duration=a.duration, surge_at=a.surge_at, surge_for=a.surge_for, log=log,
+        listener=listener)
 
 
 if __name__ == "__main__":

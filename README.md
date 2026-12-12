@@ -1,162 +1,231 @@
-# RideFlow – Step 1: Event simulator (New York City)
+# RideFlow – real-time ride hailing for New York City
 
-This step makes the live data for RideFlow.
+Team 9, Real-Time Big Data Hackathon. Riders are matched to the nearest idle driver in
+under a second, prices surge when one area floods with requests, and every booking gets an
+honest ETA from a model trained on real NYC taxi trips.
 
-| File | What it does |
-|---|---|
-| `simulator.py` | Creates the two live streams (`driver_location` and `ride_request`) and sends them to Kafka at 5,000 events per second, with GPS noise, late events and duplicate events. Where and how fast things happen comes from real NYC taxi trips. |
-| `output.py` | Reads the streams back and shows you what is arriving: events per second, % late, % duplicates and some sample events. |
-| `test_simulator.py` | Tests that check the rate, the late events, the duplicates, the GPS noise, the surge mode and the real-data shaping. |
-| `stream_trips.py` | Sends the real TLC taxi trips from a parquet file into Kafka (topic `taxi_trips`) one row at a time, with a delay. |
-| `prepare_data.py` | Reads a month of TLC trips and writes `nyc_profile.json` (busy zones, where trips go, speed per hour). |
-| `reference_data.py` | Builds the batch reference data from the TLC file: `data/base_fares.csv` and `data/trip_history.parquet` (30 days of trips). |
-| `nyc_zones.csv`, `nyc_h3_zones.csv`, `nyc_profile.json` | The 263 TLC taxi zones, the H3 resolution-8 zone map (1,058 cells → taxi zone), and the patterns learned from January 2026 yellow-taxi trips. |
+Everything on screen comes live from our own simulator through Kafka, Spark, Redis and the
+AI model. Nothing is pre-recorded.
 
-`docker-compose.yml` starts Kafka (3 brokers).
+## Architecture
 
-## Real data (NYC TLC trip records)
-
-Download a month from https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page
-(we used `yellow_tripdata_2026-01.parquet`: 3,724,889 trips, 3,486,904 left after cleaning).
-
-```bash
-# Learn the city's patterns for the simulator (already done, result is in nyc_profile.json)
-python prepare_data.py yellow_tripdata_2026-01.parquet
-
-# Replay the real trips into Kafka, row by row
-python stream_trips.py yellow_tripdata_2026-01.parquet                 # 10 trips/s (0.1 s delay)
-python stream_trips.py yellow_tripdata_2026-01.parquet --delay 0.01    # 100 trips/s
-python stream_trips.py yellow_tripdata_2026-01.parquet --speedup 60    # real timing, 60x faster
-python stream_trips.py yellow_tripdata_2026-01.parquet --limit 5 --print   # look at 5 rows, no Kafka
+```mermaid
+flowchart LR
+    SIM["simulator.py<br/>13k drivers, 5,000 events/s<br/>noise, late, duplicates"] -->|driver_location<br/>ride_request| K[("Kafka<br/>3 brokers, 6 partitions<br/>RF 3, min ISR 2")]
+    APP["Rider app"] -->|ride_request| K
+    K --> ETL["stream_etl.py (Spark)<br/>GPS → H3 zone<br/>1-min sliding windows"]
+    ETL -->|hot store| R[("Redis<br/>GEO idle drivers<br/>zone windows, surge")]
+    ETL -->|bronze| L[("Parquet lake<br/>bronze / silver / gold")]
+    K --> M["matching_service.py<br/>nearest idle ≤ 3 km<br/>Redis GEOSEARCH"]
+    R --> M
+    M -->|ride_matched| K
+    K --> AI["ai_service.py<br/>ETA model (pickup + trip)<br/>fare × surge"]
+    R --> AI
+    AI -->|booking_scored| K
+    R --> SURGE["surge_engine.py<br/>demand / supply per zone<br/>every 30 s"]
+    SURGE -->|zone_surge, zone_stats| K
+    SURGE --> R
+    K --> FC["demand_forecast.py<br/>next 30 min per zone<br/>+ repositioning hints"]
+    FC -->|demand_forecast<br/>reposition_hints| K
+    K --> WEB["web_server.py<br/>WebSocket push"]
+    WEB --> APP
+    WEB --> OPS["Ops dashboard<br/>heatmaps + metrics"]
+    L --> BATCH["batch_etl.py (Spark)<br/>Bronze → Silver → Gold"]
 ```
 
-## Reference data (batch)
+| Layer (owner) | File | What it does |
+|---|---|---|
+| 1 Simulator | `simulator.py` | Both live streams at a target rate, shaped by real TLC trips: 8 m GPS noise, 0.2% GPS jumps, 5% late events (5–60 s), 2% duplicates. Surge mode for the demo. |
+| 2 Ingestion | `docker-compose.yml`, `topics.py` | 3 Kafka brokers (KRaft), every topic 6 partitions, replication 3, `min.insync.replicas=2`. Producers use `acks=all` and idempotence. |
+| 3 Stream ETL | `stream_etl.py` (Spark Structured Streaming) | Every GPS ping goes to an H3 res-8 zone. Newest position per driver goes to Redis each second (late and duplicate pings can't overwrite newer data). Idle drivers and requests per zone in 1-minute windows sliding every 10 s, with a 90 s watermark. All raw events go to the bronze lake. |
+| Matching | `matching_service.py` | Nearest idle driver within 3 km: `GEOSEARCH` plus an atomic hold in one Lua script, so two workers can never take the same car. Duplicate requests are dropped. |
+| Surge | `surge_engine.py` | Multiplier per zone from demand ÷ supply over the zone and its neighbours, compared with the city. Refreshed every 30 s, moves at most 0.5 per refresh, capped at 3×. |
+| 6 AI, real time | `train_eta.py`, `ai_service.py` | Quantile gradient-boosting models (p50 and p90) trained on 1M real TLC trips. They score the pickup ETA and trip ETA of every booking in micro-batches, and the fare is base fare × surge. |
+| 6 AI, batch | `demand_forecast.py` | A Poisson GBM learns demand per zone, half-hour and weekday from 30 days of history. Every minute it forecasts the next 30 min for every zone. |
+| Stretch | `demand_forecast.py` | Repositioning hints: zones that will lack drivers in the next 15 min pull idle drivers from zones up to 2 rings away. Each hint names the actual nearest idle drivers. |
+| 4 Batch ETL | `batch_etl.py` (Spark) | Bronze → Silver (dedupe, NYC bounds, impossible speeds, GPS jumps) → Gold daily tables: `trips_per_zone_hour`, `driver_utilisation`, `cancellations`. Writes a data quality report. |
+| 5 Storage | Redis + Parquet | Redis is the hot store (GEO set, zone windows, surge, forecast). Parquet holds bronze, silver and gold, partitioned by date. |
+| 7 Frontend | `web_server.py`, `web/rider.html`, `web/ops.html` | The rider app books a ride, shows fare and ETA ranges, then the driver moving on the map. The ops dashboard shows live demand, supply, surge and forecast heatmaps, repositioning hints, and the metrics panel (events/s, consumer lag, latency). Everything is pushed over WebSockets. |
+| QA / reliability | `test_simulator.py`, `test_pipeline.py`, `chaos_test.py`, `run_all.py` | Tests, a kill-a-broker test, and a launcher that restarts any service that dies. |
 
-All of it comes from the TLC file:
+Reference data and the real dataset: `prepare_data.py`, `reference_data.py`, `stream_trips.py` (see below).
 
-```bash
-python reference_data.py yellow_tripdata_2026-01.parquet      # about 7 seconds
-```
+## Setup (once)
 
-- **Zone map:** `nyc_h3_zones.csv` maps every H3 resolution-8 cell in NYC (1,058 cells) to its TLC taxi zone and borough.
-- **Base fare per vehicle type:** `data/base_fares.csv`. "standard" is fitted on 2.2 million real metered fares:
-  $2.23 + $1.57/km + $0.52/min. The others are multiples of it: shared ×0.75, comfort ×1.3, xl ×1.6, black ×2.2.
-- **30 days of trip history:** `data/trip_history.parquet`, about 608,000 trips. Every trip copies a real
-  trip (same weekday, time of day, pickup and drop zone, distance and duration) and adds rider, driver,
-  vehicle type, H3 cells, surge, fare and status (92% completed, 5% cancelled by the rider, 3% by the driver).
-
-What the simulator takes from the data:
-
-- **Where requests start:** pickup zones are picked as often as in the real data (Upper East
-  Side, Midtown, JFK and Penn Station are the busiest).
-- **Where requests go:** the drop zone is picked from the real top 25 destinations of the pickup zone.
-- **Where drivers are:** drivers are spread over Manhattan, Queens, Brooklyn and the Bronx in the
-  same proportion as real pickups, and drive between real taxi zones.
-- **How fast drivers go:** the real median taxi speed for each hour of the day
-  (about 25 km/h at 5 AM, about 13 km/h in the afternoon).
-
-## How to run it
+You need Python 3.10+, Docker and Java 17+ (for Spark).
 
 ```bash
 pip install -r requirements.txt
+docker compose up -d                      # Kafka x3 + Redis
 
-# 1. Start Kafka
-docker compose up -d
-
-# 2. Start the simulator (5,000 events/s)
-python simulator.py
-
-# 3. In a second terminal, watch what arrives
-python output.py
+# Real data: a month of NYC TLC yellow-taxi trips, e.g. yellow_tripdata_2026-01.parquet
+# https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page
+TLC=yellow_tripdata_2026-01.parquet       # or your cleaned file
+python prepare_data.py $TLC               # city patterns for the simulator  -> nyc_profile.json
+python reference_data.py $TLC             # base fares + 30-day history      -> data/
+python train_eta.py $TLC                  # ETA model                        -> models/eta_model.joblib
+python demand_forecast.py train           # demand model                     -> models/demand_model.joblib
 ```
 
-No Kafka? You can still see it work:
+To use a different (for example cleaned) TLC file, run those four lines again with the new file.
+
+## Run everything
 
 ```bash
-python simulator.py --sink print --rate 200 | python output.py --stdin
+python run_all.py                    # all services; Ctrl+C stops everything
+python run_all.py --surge-at 120     # demo: the game at Madison Square Garden ends after 2 min
 ```
 
-Run the tests:
+- Rider app: http://localhost:8000. Click a pickup, click a drop, then **Request ride**.
+- Ops dashboard: http://localhost:8000/ops
+
+Each service writes to `logs/<service>.log`. While the simulator runs, you can create a file
+named `SURGE_ON` to start the flood and delete it to stop it.
+
+Teammates can run any part on its own, for example `python matching_service.py` or
+`python simulator.py --rate 1000`. Every service creates the topics it needs.
+
+Daily batch:
 
 ```bash
-pytest -v                                        # 25 tests, under a minute
-KAFKA_BOOTSTRAP=localhost:9092 pytest -v         # adds the test that goes through Kafka
+python batch_etl.py                  # or --date 2026-12-12
 ```
 
-## The two streams
+## Kafka topics
 
-**driver_location**: every driver sends one ping every 3 seconds.
-
-```json
-{"event_id": "3e685fd9-…", "driver_id": "DRV-NY-4986037", "lat": 40.746887, "lon": -73.999581,
- "speed_kmph": 29.5, "status": "on_trip", "timestamp": "2026-12-12T06:17:13.977Z"}
-```
-
-`status` is `idle`, `on_trip` or `offline`.
-
-**ride_request**
-
-```json
-{"event_id": "ec0e2ab5-…", "request_id": "95607ecb-…", "rider_id": "RDR-77713589",
- "pickup_lat": 40.757779, "pickup_lon": -73.995105, "drop_lat": 40.724101, "drop_lon": -74.009687,
- "vehicle_type": "xl", "timestamp": "2026-12-12T06:17:18.977Z"}
-```
-
-`vehicle_type` is `standard`, `shared`, `comfort`, `xl` or `black`.
-
-- `timestamp` is when the event happened (UTC). A late event keeps its old timestamp.
-- `event_id` is unique. A duplicate has the same `event_id`, so it can be removed later.
-- Driver, rider and request IDs are made with Faker.
-- Zones are H3 resolution 8. The stream processing step will turn each GPS point into a zone.
-
-## How the simulator works
-
-1. **Drivers.** At 5,000 events/s there are 13,235 drivers spread over Manhattan, Queens,
-   Brooklyn and the Bronx. Each one drives between real taxi zones at the real speed for that
-   hour. Drivers take trips, finish them, wait for the next one, go offline and come back.
-2. **Ride requests.** About 490 per second, from and to zones picked like the real trips.
-3. **Rate.** Every 0.1 s one group of drivers sends its ping (30 groups × 0.1 s = 3 s), and
-   the right number of ride requests is added. The loop follows the real clock, so the rate
-   stays at the target. `--rate` is the total for both streams, duplicates included.
-4. **GPS noise.** Every position is moved a little (8 m on average). 0.2% of pings jump
-   150–400 m, like a bad GPS fix between tall buildings.
-5. **Late events.** 5% of events are held back and sent 5–60 s later, so they arrive out of
-   order. Before starting, the simulator runs the last minute without sending anything, so
-   the rate is right from the first second.
-6. **Duplicates.** 2% of events are sent a second time, up to 2 s later.
-7. **Surge (demo story).** A game ends at Madison Square Garden. Extra ride requests (250 per
-   second) come from the H3 zone around the venue, and idle drivers nearby start driving
-   there. Start it with `--surge-at 60` (after 60 s), or create a file named `SURGE_ON` while
-   the simulator is running (delete it to stop).
-
-## Options
-
-| Option | Default | Meaning |
+| Topic | From → to | Message |
 |---|---|---|
-| `--rate` | 5000 | events per second, both streams together |
-| `--late` | 0.05 | share of late events |
-| `--dup` | 0.02 | share of duplicate events |
-| `--gps-noise` | 8 | GPS noise in metres |
-| `--surge-at` | off | start the surge after this many seconds |
-| `--surge-for` | 300 | how long the surge lasts, in seconds |
-| `--venue` | msg | `msg` (Madison Square Garden), `yankee` or `barclays` |
-| `--duration` | forever | stop after this many seconds |
-| `--sink` | kafka | `kafka`, `print` or `none` |
-| `--bootstrap` | localhost:9092 | Kafka address |
+| `driver_location` | simulator → Spark | `driver_id, lat, lon, speed_kmph, status, timestamp` every 3 s per driver |
+| `ride_request` | simulator / rider app → matching | `request_id, rider_id, pickup/drop lat/lon, vehicle_type, timestamp` |
+| `ride_matched` | matching → AI | request + `driver_id, driver_km, pickup_zone, status` |
+| `booking_scored` | AI → web, bronze | + `pickup_eta_min/p90, trip_eta_min/p90, surge, fare_usd` |
+| `zone_surge`, `zone_stats` | surge engine → web | multiplier, idle drivers and requests per zone |
+| `demand_forecast`, `reposition_hints` | forecast → web | next 30 min per zone, where idle drivers should go |
+| `pipeline_metrics` | AI → web | scoring latency, matched share |
+| `taxi_trips` | stream_trips.py | the real TLC trips replayed row by row |
+
+## Demo story (New York version)
+
+A game ends at **Madison Square Garden**. The simulator floods the venue's zone and its
+neighbours with 250 extra requests/s. On the ops dashboard you see demand turn red around
+Penn Station, then surge climb over the next refreshes. Idle drivers within 5 km head to the
+venue, and repositioning hints point more of them there. In the rider app, a booking from MSG
+shows the surge in its fare and a longer pickup ETA.
+
+Live resilience demo: kill a broker with `docker kill rideflow-kafka-2-1`, or kill any service
+process. The dashboard keeps updating and `run_all.py` restarts the service.
+`python chaos_test.py` proves no data is lost (stop the simulator first).
+
+## The AI models
+
+**ETA (real time):** `train_eta.py` uses features pickup lat/lon, drop lat/lon, distance,
+hour and weekday. It trains on 1M trips from the TLC file, with every 5th day held out.
+
+| | Result on held-out days |
+|---|---|
+| Mean absolute error | **4.37 min** (baseline from distance and hourly speed: 7.57 min) |
+| Median absolute error | 2.84 min |
+| Trips that finished before our p90 time | 86.6% (target 90%) |
+
+The model learned from zone-to-zone TLC trips, so it has never seen a 200 m pickup. Pickup
+ETAs are therefore capped at real driving time at that hour's median TLC speed.
+
+**Demand forecast (batch):** one Poisson GBM over (zone lat/lon, half-hour slot, weekday)
+trained on the 30-day history, tested on the last 6 days. Live forecast = (half the last
+30 min + half the last 10 min × 3) × the model's growth to the next slot.
+
+| | Per zone, next 30 min (MAE) |
+|---|---|
+| Ours | **0.358** |
+| "Same as the last 30 min" | 0.418 |
+| City total error | 7.7% |
 
 ## Tested results
 
-We ran Kafka with 3 brokers, ran `python simulator.py --duration 150 --surge-at 70 --surge-for 40`
-and read everything back from Kafka with `python output.py`:
+All on one 4-core machine, with the whole pipeline running (`python run_all.py --surge-at 240`).
 
-| What | Result |
+**10-minute run at 5,000 events/s**, including the Madison Square Garden surge, killing the AI
+worker (`kill -9`) at 4 min and killing Kafka broker 3 at 6 min (back after 60 s):
+
+| Target from the brief | Result |
 |---|---|
-| Events per second, read back from Kafka | **5,052** (target 5,000) |
-| driver_location / ride_request | about 4,500/s and 500/s |
-| Late events | 5.0% (set to 5%) |
-| Duplicates | 2.0% (set to 2%) |
-| Requests near Madison Square Garden, per 15 s | about 1,450 normally, about 5,150 during the surge |
-| Send errors | 0 |
+| 5,000 events/s for 10 min | **5,128 events/s average** (lowest 5-s window 4,946), 0 send errors |
+| AI scoring p95 < 500 ms | **38 ms** median of the p95 readings, worst 99 ms |
+| End-to-end p95 < 3 s (event → pushed to screen) | **0.6 s** normally, worst 2.0 s (just after the AI worker was killed) |
+| Kill a broker / stream worker, no data lost | AI worker back in 1 s, broker kill: every service kept running, see chaos test |
+| Metrics panel | events/s, consumer lag (total and per service), hot-store age, scoring p95, event → screen p95 |
 
-`stream_trips.py` sent 5,300 real trips into `taxi_trips` with 0 errors.
-All 25 tests pass (24 offline + 1 through Kafka).
+Other numbers from that run: consumer lag about 100 messages normally (peak 28k for a few
+seconds while the killed AI worker restarted, then back to ~100). The Redis hot store is
+0.9 s old (median). 96–100% of requests found an idle driver within 3 km.
+
+**Chaos test** (`python chaos_test.py`): 5,000 events/s for 120 s, broker kafka-2 killed with
+`docker kill` at 30 s and started again at 70 s.
+
+| | |
+|---|---|
+| Simulator sent | 599,847 |
+| Delivery errors | 0 |
+| Landed in Kafka | 599,847 |
+| Read back from Kafka | 599,847 |
+| Result | **PASS: no message lost** |
+
+The simulator kept sending 5,000 events/s the whole time the broker was down. One thing we
+saw: while a broker is down, Spark's Kafka reader can pause for up to ~45 s before it moves
+to the new leader. Matching and AI keep working from the last driver positions in Redis, and
+Spark catches up with nothing lost, because Kafka keeps every message.
+
+**Rider app in a real browser** (Chrome, automated): booking from MSG to the Upper East
+Side. Driver 0.14 km away, fare $18.16, pickup 1–2 min, trip 14–19 min for 5.5 km.
+**Booking → screen 306 ms** (model scoring 27 ms). The taxi then drove to the pickup on the
+map. No JavaScript errors.
+
+**Batch ETL** on everything collected (13.9M pings, 1.7M requests, 1.2M bookings + 30-day history):
+
+| Table | Rows in | Duplicates removed | Invalid removed | Rows out |
+|---|---|---|---|---|
+| driver_location | 13,854,715 | 377,184 | 76,500 (GPS jumps) | 13,401,031 |
+| ride_request | 1,675,318 | 249,606 | 0 | 1,425,712 |
+| booking_scored | 1,244,489 | 4,773 | 0 | 1,239,716 |
+| trip_history | 608,601 | 0 | 0 | 608,601 |
+
+(Most of the duplicate requests are from our early test runs, which used a fixed seed and so
+sent the same request ids again. The simulator's own duplicate rate is 2%.)
+
+Gold: `trips_per_zone_hour` has 103k rows, `driver_utilisation` 371k and `cancellations` 108k
+(history cancel rate 8.0%). It takes about 2 minutes.
+
+**Tests:** 38 pass (`pytest`, with Kafka and Redis).
+
+## Tests
+
+```bash
+pytest -v                                                  # logic tests, no services needed
+KAFKA_BOOTSTRAP=localhost:9092 REDIS_URL=redis://localhost:6379/0 pytest -v   # + Kafka and Redis
+python chaos_test.py                                       # kill a broker mid-run, check nothing is lost
+```
+
+## The simulator in detail
+
+- **Drivers:** at 5,000 events/s there are 13,235 drivers in Manhattan, Queens, Brooklyn
+  and the Bronx, in the same proportion as real pickups. They drive between real taxi zones
+  at the real median speed for the hour (about 25 km/h at 5 AM, 13 km/h in the afternoon).
+  Trips are about 3 km by road, like TLC trips. About 30% of drivers are idle at any time.
+- **Requests:** about 490/s. Pickup zones are as busy as in the data, and drops come from
+  each zone's real top 25 destinations.
+- **Faults:** GPS noise, GPS jumps, late events and duplicates, as listed above. A late event
+  keeps its original timestamp, and a duplicate keeps its `event_id`.
+- **Rider app bookings:** the simulator also listens to `booking_scored`. When a real app
+  booking (`rider_id` starting with `WEB-`) gets a driver, that car really drives to the
+  pickup and then to the drop. That is the car you see moving.
+
+Options: `--rate`, `--late`, `--dup`, `--gps-noise`, `--surge-at`, `--surge-for`,
+`--venue msg|yankee|barclays`, `--duration`, `--sink kafka|print|none`, `--seed`.
+
+## Reference data
+
+All of it is made from the TLC file:
+
+- **Zone map:** `nyc_h3_zones.csv` covers 1,058 H3 res-8 cells → TLC taxi zone and borough.
+- **Base fares:** `data/base_fares.csv`. Standard is fitted on 2.2M metered fares: $2.23 + $1.57/km + $0.52/min. The other types are multiples: shared ×0.75, comfort ×1.3, xl ×1.6, black ×2.2.
+- **30-day history:** `data/trip_history.parquet`, about 608k trips, each a copy of a real trip with rider, driver, vehicle, surge, fare and status added (92% completed, 8% cancelled).

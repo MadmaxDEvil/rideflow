@@ -91,7 +91,7 @@ def main():
     p = argparse.ArgumentParser(description="Stream TLC taxi trips into Kafka row by row")
     p.add_argument("parquet", help="TLC trip file, e.g. yellow_tripdata_2026-01.parquet")
     p.add_argument("--topic", default=TOPIC)
-    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
+    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092,localhost:9094,localhost:9095"))
     p.add_argument("--delay", type=float, default=0.1, help="seconds to wait between rows (default 0.1)")
     p.add_argument("--speedup", type=float, help="follow the real pickup times, N times faster (ignores --delay)")
     p.add_argument("--start", type=int, default=0, help="skip this many rows first")

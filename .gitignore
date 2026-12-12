@@ -7,3 +7,6 @@ events.jsonl
 SURGE_ON
 data/trip_history.parquet
 *.parquet
+checkpoints/
+lake/
+logs/

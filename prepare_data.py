@@ -13,7 +13,8 @@ cleans them, and writes nyc_profile.json with:
   * trip distance / duration summary              -> sanity numbers for the README
 
 Zone locations come from nyc_zones.csv (centre point of each of the 263 TLC taxi zones).
-To rebuild that file from the TLC taxi zone shapes (GeoJSON in WGS84):
+To rebuild that file, and nyc_h3_zones.csv (the H3 resolution-8 zone map), from the
+TLC taxi zone shapes (GeoJSON in WGS84):
     python prepare_data.py --zones-from taxi_zones.geojson
 """
 
@@ -65,6 +66,27 @@ def zones_from_geojson(geojson_path, out_path="nyc_zones.csv"):
         w.writeheader()
         w.writerows(rows)
     print(f"wrote {out_path} with {len(rows)} zones")
+
+    # H3 resolution 8 zone map: every res-8 cell inside a taxi zone -> that zone.
+    import h3
+    cells = []
+    for feat in data["features"]:
+        p = feat["properties"]
+        if p["borough"] in ("EWR", "Unknown", "N/A"):
+            continue
+        geom = feat["geometry"]
+        polygons = geom["coordinates"] if geom["type"] == "MultiPolygon" else [geom["coordinates"]]
+        for poly in polygons:
+            shape = h3.LatLngPoly([(y, x) for x, y in poly[0]], *[[(y, x) for x, y in r] for r in poly[1:]])
+            for cell in h3.polygon_to_cells(shape, 8):
+                lat, lon = h3.cell_to_latlng(cell)
+                cells.append((cell, int(p.get("location_id") or p.get("LocationID")),
+                              p["borough"], p["zone"], round(lat, 6), round(lon, 6)))
+    with open("nyc_h3_zones.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["h3_cell", "zone_id", "borough", "zone", "lat", "lon"])
+        w.writerows(sorted(set(cells)))
+    print(f"wrote nyc_h3_zones.csv with {len(set(cells))} H3 res-8 cells")
 
 
 def build_profile(parquet_path, out_path="nyc_profile.json"):

@@ -306,3 +306,23 @@ def test_stream_trips_turns_a_row_into_a_message():
     assert msg["trip_distance_km"] == pytest.approx(1.561, abs=0.001)
     assert msg["passenger_count"] is None
     json.dumps(msg)  # must be valid JSON
+
+
+def test_reference_data_from_tlc_trips():
+    """Base fares and trip history are built from real TLC trips (skipped without the file)."""
+    import glob
+    files = glob.glob("yellow_tripdata_*.parquet") + glob.glob("/mnt/project-files/yellow_tripdata_*.parquet")
+    if not files:
+        pytest.skip("no TLC parquet file next to the tests")
+    import reference_data as rd
+    trips, zones = rd.load_trips(files[0])
+    fares, n = rd.learn_base_fares(trips)
+    std = fares.set_index("vehicle_type").loc["standard"]
+    assert n > 1000 and 1 < std.base_fare < 6 and 1 < std.per_km < 3
+    hist = rd.build_history(trips.sample(50000, random_state=1), zones, fares, days=2,
+                            trips_per_day=1000, end_day=datetime(2026, 12, 12).date())
+    assert 1500 < len(hist) < 2600
+    assert hist.status.value_counts(normalize=True)["completed"] == pytest.approx(0.92, abs=0.03)
+    assert all(h3.get_resolution(c) == 8 for c in hist.pickup_h3.head(100))
+    done = hist[hist.status == "completed"]
+    assert done.fare_usd.notna().all() and (done.dropoff_at > done.pickup_at).all()

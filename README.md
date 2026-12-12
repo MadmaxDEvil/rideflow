@@ -9,7 +9,8 @@ This step makes the live data for RideFlow.
 | `test_simulator.py` | Tests that check the rate, the late events, the duplicates, the GPS noise, the surge mode and the real-data shaping. |
 | `stream_trips.py` | Sends the real TLC taxi trips from a parquet file into Kafka (topic `taxi_trips`) one row at a time, with a delay. |
 | `prepare_data.py` | Reads a month of TLC trips and writes `nyc_profile.json` (busy zones, where trips go, speed per hour). |
-| `nyc_zones.csv`, `nyc_profile.json` | The 263 TLC taxi zones, and the patterns learned from January 2026 yellow-taxi trips. |
+| `reference_data.py` | Builds the batch reference data from the TLC file: `data/base_fares.csv` and `data/trip_history.parquet` (30 days of trips). |
+| `nyc_zones.csv`, `nyc_h3_zones.csv`, `nyc_profile.json` | The 263 TLC taxi zones, the H3 resolution-8 zone map (1,058 cells → taxi zone), and the patterns learned from January 2026 yellow-taxi trips. |
 
 `docker-compose.yml` starts Kafka (3 brokers).
 
@@ -28,6 +29,21 @@ python stream_trips.py yellow_tripdata_2026-01.parquet --delay 0.01    # 100 tri
 python stream_trips.py yellow_tripdata_2026-01.parquet --speedup 60    # real timing, 60x faster
 python stream_trips.py yellow_tripdata_2026-01.parquet --limit 5 --print   # look at 5 rows, no Kafka
 ```
+
+## Reference data (batch)
+
+All of it comes from the TLC file:
+
+```bash
+python reference_data.py yellow_tripdata_2026-01.parquet      # about 7 seconds
+```
+
+- **Zone map:** `nyc_h3_zones.csv` maps every H3 resolution-8 cell in NYC (1,058 cells) to its TLC taxi zone and borough.
+- **Base fare per vehicle type:** `data/base_fares.csv`. "standard" is fitted on 2.2 million real metered fares:
+  $2.23 + $1.57/km + $0.52/min. The others are multiples of it: shared ×0.75, comfort ×1.3, xl ×1.6, black ×2.2.
+- **30 days of trip history:** `data/trip_history.parquet`, about 608,000 trips. Every trip copies a real
+  trip (same weekday, time of day, pickup and drop zone, distance and duration) and adds rider, driver,
+  vehicle type, H3 cells, surge, fare and status (92% completed, 5% cancelled by the rider, 3% by the driver).
 
 What the simulator takes from the data:
 
@@ -63,7 +79,7 @@ python simulator.py --sink print --rate 200 | python output.py --stdin
 Run the tests:
 
 ```bash
-pytest -v                                        # 23 tests, under a minute
+pytest -v                                        # 25 tests, under a minute
 KAFKA_BOOTSTRAP=localhost:9092 pytest -v         # adds the test that goes through Kafka
 ```
 
@@ -143,4 +159,4 @@ and read everything back from Kafka with `python output.py`:
 | Send errors | 0 |
 
 `stream_trips.py` sent 5,300 real trips into `taxi_trips` with 0 errors.
-All 24 tests pass (23 offline + 1 through Kafka).
+All 25 tests pass (24 offline + 1 through Kafka).
